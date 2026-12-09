@@ -37,8 +37,14 @@ type shellSession struct {
 	lastActive                   time.Time
 	lastShown                    string
 	keyboard                     *telegram.InlineKeyboardMarkup
-	client                       *telegram.Client
-	plain                        bool
+	client                       shellClient
+	// 私聊组件和来源菜单始终使用不同消息身份；安装成功前不接收输入。
+	widget      bool
+	menuID      int64
+	back        string
+	nextEdit    time.Time
+	editBackoff time.Duration
+	plain       bool
 	// 目录状态与终端输出分离，读取结果通过代次检查防止覆盖后续视图。
 	directoryView       bool
 	directoryLoading    bool
@@ -186,8 +192,8 @@ func (b *Bot) stopShells() {
 }
 
 // promptExec 先预留聊天再后台连接，慢 Docker/TG 请求不占用长轮询。
-func (b *Bot) promptExec(chatID int64, id, name, hostID string, messageID, userID int64) {
-	if userID <= 0 {
+func (b *Bot) promptExec(chatID int64, id, name, hostID string, messageID, userID int64, private bool) {
+	if userID <= 0 || (private && (messageID <= 0 || userID != chatID)) {
 		b.reply(chatID, "⛔ 无法验证终端发起者身份。")
 		return
 	}
@@ -199,6 +205,10 @@ func (b *Bot) promptExec(chatID int64, id, name, hostID string, messageID, userI
 	client := b.client
 	b.mu.Unlock()
 	s := &shellSession{id: id, name: name, hostID: hostID, token: hex.EncodeToString(nonce[:]), chatID: chatID, ownerID: userID, resultMsgID: messageID, done: make(chan struct{}), input: make(chan shellInput, 32), lastActive: time.Now(), client: client}
+	if private {
+		s.widget, s.menuID, s.resultMsgID = true, messageID, 0
+		s.back = b.returnMenu(chatID, messageID)
+	}
 	b.shellMu.Lock()
 	if b.shellStopped || b.shells[chatID] != nil || len(b.shells) >= 16 {
 		b.shellMu.Unlock()
@@ -238,20 +248,22 @@ func (b *Bot) startShell(s *shellSession) {
 	}
 	s.terminal = terminal
 	s.mu.Unlock()
-	kb, err := b.encodeKeyboard(s.chatID, shellKeyboard(s.token))
-	if err != nil {
-		b.removeShell(s)
-		return
+	if !s.widget {
+		kb, err := b.encodeKeyboard(s.chatID, shellKeyboard(s.token))
+		if err != nil {
+			b.removeShell(s)
+			return
+		}
+		directoryKB, err := b.encodeKeyboard(s.chatID, shellDirectoryKeyboard(s.token))
+		if err != nil {
+			b.removeShell(s)
+			return
+		}
+		s.mu.Lock()
+		s.keyboard = kb
+		s.directoryKeyboard = directoryKB
+		s.mu.Unlock()
 	}
-	directoryKB, err := b.encodeKeyboard(s.chatID, shellDirectoryKeyboard(s.token))
-	if err != nil {
-		b.removeShell(s)
-		return
-	}
-	s.mu.Lock()
-	s.keyboard = kb
-	s.directoryKeyboard = directoryKB
-	s.mu.Unlock()
 	if err = b.renderShell(s, true); err != nil {
 		// 界面初始化失败必须可见，避免用户点击后终端无声关闭。
 		logx.Errorf("Telegram Shell 初始化界面失败: %v", err)
@@ -261,7 +273,20 @@ func (b *Bot) startShell(s *shellSession) {
 	}
 	go b.shellReadLoop(s, terminal)
 	go b.shellWriteLoop(s, terminal)
-	ticker := time.NewTicker(3 * time.Second)
+	// 仅当前交互会话以 300ms 检查输出，退出时停止，不修改 Bot 全局轮询配置。
+	// 单个后台刷新者合并检查信号，Telegram 请求慢也不阻塞本地超时检查。
+	refresh := make(chan struct{}, 1)
+	go func() {
+		for {
+			select {
+			case <-s.done:
+				return
+			case <-refresh:
+				_ = b.renderShell(s, false)
+			}
+		}
+	}()
+	ticker := time.NewTicker(300 * time.Millisecond)
 	defer ticker.Stop()
 	for {
 		select {
@@ -276,7 +301,10 @@ func (b *Bot) startShell(s *shellSession) {
 				b.finishShell(s.chatID, s)
 				return
 			}
-			_ = b.renderShell(s, false)
+			select {
+			case refresh <- struct{}{}:
+			default:
+			}
 		}
 	}
 }
@@ -330,7 +358,7 @@ func (b *Bot) shellWriteLoop(s *shellSession, t io.Writer) {
 func (b *Bot) enqueueShell(s *shellSession, in shellInput) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed {
+	if s.closed || (s.widget && s.resultMsgID <= 0) {
 		return false
 	}
 	select {
@@ -511,8 +539,11 @@ func shellBody(s *shellSession, plain bool) string {
 func (b *Bot) renderShell(s *shellSession, initial bool) error {
 	s.renderMu.Lock()
 	defer s.renderMu.Unlock()
+	if s.widget {
+		return renderShellWidget(s, initial)
+	}
 	s.mu.Lock()
-	if s.closed {
+	if s.closed || (!initial && time.Now().Before(s.nextEdit)) {
 		s.mu.Unlock()
 		return nil
 	}
@@ -548,19 +579,24 @@ func (b *Bot) renderShell(s *shellSession, initial bool) error {
 			messageID, err = s.client.SendMessageReturnID(s.chatID, fallbackBody, kb)
 		}
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.deferEditLocked(err)
 	if err == nil {
-		s.mu.Lock()
 		if plain {
 			body = fallbackBody
 		}
 		s.lastShown = body
 		s.resultMsgID = messageID
 		s.plain = plain
-		s.mu.Unlock()
 	}
 	return err
 }
 func (b *Bot) finishShell(chatID int64, s *shellSession) {
+	b.finishShellWithMenu(chatID, s, false)
+}
+
+func (b *Bot) finishShellWithMenu(chatID int64, s *shellSession, mainMenu bool) {
 	if !s.close() {
 		return
 	}
@@ -569,6 +605,12 @@ func (b *Bot) finishShell(chatID int64, s *shellSession) {
 		s.renderMu.Lock()
 		defer s.renderMu.Unlock()
 		defer b.removeShell(s)
+		if s.widget {
+			if b.getShell(chatID) == s {
+				b.restoreWidgetMenu(s, mainMenu, b.lookupShellContainer)
+			}
+			return
+		}
 		s.mu.Lock()
 		id := s.resultMsgID
 		body := shellBody(s, s.plain) + "\n<b>终端已关闭。</b>"
@@ -593,6 +635,9 @@ func (b *Bot) handleShellCallback(chatID int64, cb *telegram.CallbackQuery, mess
 	parts := strings.Split(cb.Data, "|")
 	action := ""
 	s := b.getShell(chatID)
+	if s != nil && s.widget && (parts[0] == "shell" || parts[0] == "shhist" || parts[0] == "shexit") {
+		return true
+	}
 	if parts[0] == "shell" {
 		if len(parts) != 3 || s == nil || !s.authorized(chatID, shellCallbackOwner(cb), messageID, parts[1]) {
 			return true

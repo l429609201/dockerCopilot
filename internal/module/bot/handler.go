@@ -27,6 +27,16 @@ func (b *Bot) handleUpdate(u telegram.Update) {
 			logx.Errorf("Telegram 处理更新 panic 已恢复: %v", r)
 		}
 	}()
+	if q := u.WidgetQuery; q != nil {
+		// 查询确认不含容器信息，即使按钮过期也停止客户端的等待动画。
+		if q.ID != "" {
+			_ = b.client.AnswerWidgetQuery(q.ID)
+			if q.Chat != nil && b.isAllowed(q.Chat.ID) {
+				b.handleShellWidget(q)
+			}
+		}
+		return
+	}
 	chatID := u.ChatID()
 	if chatID == 0 {
 		return
@@ -59,8 +69,12 @@ func (b *Bot) handleCommand(chatID int64, text string, msgID int64, userID int64
 		case "/exit", "/quit", "/cancel":
 			b.finishShell(chatID, s)
 		case "/menu", "/start":
-			b.finishShell(chatID, s)
-			b.sendMainMenu(chatID)
+			if s.widget {
+				b.finishShellWithMenu(chatID, s, true)
+			} else {
+				b.finishShell(chatID, s)
+				b.sendMainMenu(chatID)
+			}
 		default:
 			b.runShellCommand(chatID, s, text, msgID)
 		}
@@ -146,6 +160,11 @@ func (b *Bot) handleCallback(chatID int64, cb *telegram.CallbackQuery) {
 
 	// 终端身份路由先于通用三段回调，旧按钮也必须严格绑定当前会话。
 	if b.handleShellCallback(chatID, cb, messageID) {
+		return
+	}
+
+	// 私聊的来源菜单在切换期间由终端独占；迟到点击不能把它改成新菜单后再被删除。
+	if s := b.getShell(chatID); s != nil && s.widget && messageID == s.menuID {
 		return
 	}
 
@@ -281,8 +300,8 @@ func (b *Bot) handleCallback(chatID int64, cb *telegram.CallbackQuery) {
 			b.sendTagSwitch(chatID, id, name, host, messageID)
 			return
 		case "execp":
-			// 在面板消息上直接开启 Shell（编辑本条消息），退出后恢复面板菜单
-			b.promptExec(chatID, id, name, host, messageID, shellCallbackOwner(cb))
+			private := cb.Message != nil && cb.Message.Chat != nil && cb.Message.Chat.Type == "private"
+			b.promptExec(chatID, id, name, host, messageID, shellCallbackOwner(cb), private)
 			return
 		case "rename":
 			b.promptRename(chatID, id, name, host)
@@ -619,8 +638,14 @@ func (b *Bot) sendContainerPanel(chatID int64, id, name, hostID string, messageI
 		b.reply(chatID, "❌ 容器不存在或已被删除")
 		return
 	}
-	id = c.ID
-	name = containerName(c)
+	text, kb := containerPanelView(c, hostID, b.returnMenu(chatID, messageID))
+	b.editOrReplyKeyboard(chatID, messageID, text, kb)
+}
+
+// 从当前容器状态构建面板，让新发菜单和原位编辑使用同一套操作与主机绑定。
+func containerPanelView(c MyType.Container, hostID, back string) (string, *telegram.InlineKeyboardMarkup) {
+	id := c.ID
+	name := containerName(c)
 	running := strings.EqualFold(c.State, "running")
 	paused := strings.EqualFold(c.State, "paused")
 	// host 码后缀：拼到每个 callback 末尾，让子操作知道目标主机
@@ -691,16 +716,9 @@ func (b *Bot) sendContainerPanel(chatID int64, id, name, hostID string, messageI
 
 	// 第六行：返回列表
 	rows = append(rows, []telegram.InlineKeyboardButton{
-		{Text: "⬅ 返回列表", CallbackData: b.returnMenu(chatID, messageID)},
+		{Text: "⬅ 返回列表", CallbackData: back},
 	})
-
-	kb := &telegram.InlineKeyboardMarkup{InlineKeyboard: rows}
-	// 如果有 messageID，编辑原消息；否则发送新消息
-	if messageID > 0 {
-		b.editMessageKeyboard(chatID, messageID, text.String(), kb)
-	} else {
-		b.replyKeyboard(chatID, text.String(), kb)
-	}
+	return text.String(), &telegram.InlineKeyboardMarkup{InlineKeyboard: rows}
 }
 
 // mainMenuKeyboard 返回主菜单按钮布局（发送与编辑共用）。

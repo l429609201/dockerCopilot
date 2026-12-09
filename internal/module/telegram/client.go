@@ -61,6 +61,24 @@ func (e *apiError) Error() string {
 	return fmt.Sprintf("telegram api error (HTTP %d, code %d): %s", e.httpStatus, e.code, e.description)
 }
 
+type rateLimitError struct {
+	seconds     int
+	description string
+}
+
+func (e *rateLimitError) Error() string {
+	return fmt.Sprintf("Telegram 限流 (429)，retry_after=%d 秒: %s", e.seconds, e.description)
+}
+
+// RetryAfter 返回 Telegram 指示的退避时间；未提供时由调用方决定重试策略。
+func RetryAfter(err error) time.Duration {
+	var e *rateLimitError
+	if errors.As(err, &e) && e.seconds > 0 {
+		return time.Duration(e.seconds) * time.Second
+	}
+	return 0
+}
+
 // IsRichMessageUnsupported 仅识别明确能力拒绝，防止网络失败后降级重复发送。
 // 泛化 404 可能是无效 token，不能作为不支持依据。
 func IsRichMessageUnsupported(err error) bool {
@@ -169,11 +187,12 @@ func (c *Client) request(method, contentType string, data []byte, out interface{
 			}
 			if apiResp.ErrorCode == 429 || resp.StatusCode == 429 {
 				delay := apiResp.Parameters.RetryAfter
-				if attempt < 2 && delay > 0 && delay <= 5 {
+				// 组件编辑由上层合并最新状态后重试，避免阻塞后补发过时的输出。
+				if method != "editMessageWidgetData" && attempt < 2 && delay > 0 && delay <= 5 {
 					time.Sleep(time.Duration(delay) * time.Second)
 					continue
 				}
-				return fmt.Errorf("Telegram 限流 (429)，retry_after=%d 秒: %s", delay, c.redact(apiResp.Description))
+				return &rateLimitError{seconds: delay, description: c.redact(apiResp.Description)}
 			}
 			return &apiError{method: method, httpStatus: resp.StatusCode, code: apiResp.ErrorCode, description: c.redact(apiResp.Description)}
 		}
@@ -192,6 +211,8 @@ func (c *Client) GetUpdates(offset, timeout int) ([]Update, error) {
 	payload := map[string]interface{}{
 		"offset":  offset,
 		"timeout": timeout,
+		// 显式订阅支持的更新，防止沿用旧配置时收不到组件查询。
+		"allowed_updates": []string{"message", "callback_query", "widget_query"},
 	}
 	var updates []Update
 	if err := c.call("getUpdates", payload, &updates); err != nil {
@@ -253,6 +274,34 @@ func (c *Client) EditRichMessage(chatID, messageID int64, html string, keyboard 
 		"rich_message": InputRichMessage{HTML: html, SkipEntityDetection: true},
 		"reply_markup": keyboard,
 	}, nil)
+}
+
+// SendShellWidget 发送可交互的非共享组件；终端状态只写入该消息的 chat_data。
+func (c *Client) SendShellWidget(chatID int64, html, data string) (int64, error) {
+	var msg Message
+	err := c.call("sendWidget", map[string]interface{}{
+		"chat_id": chatID, "html": html, "chat_data": data, "allow_queries": true,
+		"caption": "容器 Shell · 在聊天框发送命令，输入 /exit 关闭并返回。",
+	}, &msg)
+	if err != nil {
+		return 0, err
+	}
+	if msg.MessageID == 0 {
+		return 0, errors.New("Telegram 未返回组件消息 ID")
+	}
+	return msg.MessageID, nil
+}
+
+// EditShellWidget 仅更新指定消息的状态；空字符串表示清除原有数据。
+func (c *Client) EditShellWidget(chatID, messageID int64, data string) error {
+	return c.call("editMessageWidgetData", map[string]interface{}{
+		"chat_id": chatID, "message_id": messageID, "chat_data": data,
+	}, nil)
+}
+
+// AnswerWidgetQuery 确认组件查询，不在应答中回传终端数据。
+func (c *Client) AnswerWidgetQuery(id string) error {
+	return c.call("answerWidgetQuery", map[string]string{"widget_query_id": id}, nil)
 }
 
 // DeleteMessage 删除指定消息。私聊中 Bot 可删除收到的消息（48 小时内）。

@@ -1,0 +1,50 @@
+<style>
+body { margin: 10px; color: var(--tg-theme-text-color); }
+h3 { margin: 0; font-size: 1em; }
+pre {
+  font: 13px monospace; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text;
+  background: var(--tg-theme-secondary-bg-color); padding: 8px; margin: 6px 0;
+}
+small { color: var(--tg-theme-hint-color); }
+nav { display: flex; flex-wrap: wrap; gap: 4px; margin: 6px 0; }
+</style>
+<h3 id="title">容器 Shell</h3>
+<pre id="out">等待终端输出…</pre>
+<nav>
+  <button data-k="ctrlc">Ctrl+C</button><button data-k="tab">Tab</button>
+  <button data-k="up">↑</button><button data-k="down">↓</button><button data-k="enter">回车</button>
+  <button data-k="close">关闭并返回</button>
+</nav>
+<small id="status">在聊天框发送命令，结果显示在这里。</small>
+<script>
+const w = TelegramWidget;
+const el = id => document.querySelector('#' + id);
+const hint = el('status').textContent;
+let nonce = '', busy = false;
+function draw() {
+  const state = JSON.parse(w.chatData || '{}');
+  nonce = state.n || '';
+  el('title').textContent = state.t || '容器 Shell';
+  // 气泡不能滚动：保留末尾而不是把新输出裁掉。不要解析终端返回的 HTML。
+  const lines = (state.o || '等待终端输出…').split('\n').slice(-10);
+  el('out').textContent = Array.from(lines.join('\n')).slice(-280).join('');
+}
+for (const btn of document.querySelectorAll('button')) {
+  btn.onclick = async () => {
+    if (busy || !nonce) return;
+    busy = true;
+    el('status').textContent = '正在发送…';
+    try {
+      await w.request(nonce + ':' + btn.dataset.k);
+      el('status').textContent = hint;
+    } catch {
+      el('status').textContent = '操作未确认，请检查终端状态。';
+    } finally {
+      busy = false;
+    }
+  };
+}
+w.onEvent('chatDataChanged', draw);
+draw();
+w.ready();
+</script>
