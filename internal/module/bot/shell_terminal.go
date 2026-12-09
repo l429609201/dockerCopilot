@@ -39,6 +39,7 @@ type shellSession struct {
 	keyboard                     *telegram.InlineKeyboardMarkup
 	client                       shellClient
 	// 私聊组件和来源菜单始终使用不同消息身份；安装成功前不接收输入。
+	outputReady chan struct{} // 单个待刷新信号，不按输出块排队。
 	widget      bool
 	menuID      int64
 	back        string
@@ -271,6 +272,15 @@ func (b *Bot) startShell(s *shellSession) {
 		b.reply(s.chatID, "❌ 终端界面初始化失败，请检查服务日志中的 Telegram Shell 错误。")
 		return
 	}
+	// 私聊输出直接通知刷新者；普通消息面板保留周期刷新。
+	if s.widget {
+		s.outputReady = make(chan struct{}, 1)
+		go widgetOutputLoop(s.done, s.outputReady, func() time.Time {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			return s.nextEdit
+		}, func() error { return b.renderShell(s, false) })
+	}
 	go b.shellReadLoop(s, terminal)
 	go b.shellWriteLoop(s, terminal)
 	// 仅当前交互会话以 300ms 检查输出，退出时停止，不修改 Bot 全局轮询配置。
@@ -301,6 +311,9 @@ func (b *Bot) startShell(s *shellSession) {
 				b.finishShell(s.chatID, s)
 				return
 			}
+			if s.widget {
+				continue
+			}
 			select {
 			case refresh <- struct{}{}:
 			default:
@@ -316,6 +329,10 @@ func (b *Bot) shellReadLoop(s *shellSession, t io.Reader) {
 			s.mu.Lock()
 			s.output.append(buf[:n])
 			s.mu.Unlock()
+			select {
+			case s.outputReady <- struct{}{}:
+			default:
+			}
 		}
 		if err != nil {
 			b.finishShell(s.chatID, s)
