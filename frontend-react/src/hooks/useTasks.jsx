@@ -1,15 +1,30 @@
 import { createContext, useContext, useState, useEffect, useRef, useCallback } from 'react'
 
 const TaskContext = createContext(null)
+const hiddenKey = 'docker_copilot_hidden_task_runs_v1'
+
+// 定时任务会复用 ID；记录已清除的执行批次，而不是永久屏蔽该 ID。
+function taskRunKey(t) {
+  return JSON.stringify([t.id, t.startedAt || 0])
+}
+
+function readHidden() {
+  try {
+    const keys = JSON.parse(localStorage.getItem(hiddenKey) || '[]')
+    return new Set(Array.isArray(keys) ? keys.filter(k => typeof k === 'string') : [])
+  } catch {
+    return new Set()
+  }
+}
 
 // 任务中心全局上下文：通过 SSE 实时接收后端「全部后台任务」列表，
 // 覆盖容器更新/恢复/镜像拉取/Compose/定时更新/镜像清理等所有任务。
 // - addTask：本地乐观占位（SSE 数据到达后自动合并/覆盖）；
-// - removeTask：加入本地隐藏集合（后端内存 map 仍在，故前端本地过滤）。
+// - dismissTasks：仅在本浏览器持久化已清除的完成任务，不改动后端历史。
 export function TaskProvider({ children }) {
   const [remoteTasks, setRemoteTasks] = useState([]) // 来自 SSE 的后端任务
   const [localTasks, setLocalTasks] = useState([])   // 本地乐观占位（尚未被后端确认）
-  const [hidden, setHidden] = useState(() => new Set()) // 被用户清除的任务ID
+  const [hidden, setHidden] = useState(readHidden)
   const doneCbRef = useRef({}) // 任务完成回调
   const remoteTasksRef = useRef([]) // 保留最新任务快照，处理 SSE 比提交响应先到的情况
 
@@ -27,14 +42,20 @@ export function TaskProvider({ children }) {
     }
     setLocalTasks(prev => remoteTasksRef.current.some(t => t.id === id) || prev.some(t => t.id === id) ? prev
       : [...prev, { id, title: title || '后台任务', percentage: 0, message: '排队中', isDone: false, failed: false }])
-    setHidden(prev => { if (!prev.has(id)) return prev; const n = new Set(prev); n.delete(id); return n })
   }, [])
 
-  const removeTask = useCallback((id) => {
-    delete doneCbRef.current[id]
-    setLocalTasks(prev => prev.filter(t => t.id !== id))
-    setHidden(prev => { const n = new Set(prev); n.add(id); return n })
-  }, [])
+  const dismissTasks = useCallback((items) => {
+    const keys = items.filter(t => t.isDone).map(taskRunKey)
+    if (!keys.length) return
+    // 合并其他标签页已写入的记录；同一批清除只同步写一次，立即刷新也不会丢失。
+    const next = readHidden()
+    for (const key of hidden) next.add(key)
+    for (const key of keys) next.add(key)
+    try { localStorage.setItem(hiddenKey, JSON.stringify([...next])) } catch {
+      // 存储不可写时，至少在当前页面保持隐藏。
+    }
+    setHidden(next)
+  }, [hidden])
 
   // 建立 SSE 连接，接收后端全部任务列表
   useEffect(() => {
@@ -87,11 +108,11 @@ export function TaskProvider({ children }) {
 
   // 合并：后端任务 + 本地占位，过滤被隐藏的，按开始时间倒序
   const tasks = [...remoteTasks, ...localTasks]
-    .filter(t => !hidden.has(t.id))
+    .filter(t => !hidden.has(taskRunKey(t)))
     .sort((a, b) => (b.startedAt || 0) - (a.startedAt || 0))
 
   return (
-    <TaskContext.Provider value={{ tasks, addTask, removeTask }}>
+    <TaskContext.Provider value={{ tasks, addTask, dismissTasks }}>
       {children}
     </TaskContext.Provider>
   )
@@ -116,7 +137,7 @@ export function useTasks() {
   const ctx = useContext(TaskContext)
   if (!ctx) {
     // 未包裹 Provider 时降级为空实现，避免组件崩溃
-    return { tasks: [], addTask: () => {}, removeTask: () => {} }
+    return { tasks: [], addTask: () => {}, dismissTasks: () => {} }
   }
   return ctx
 }

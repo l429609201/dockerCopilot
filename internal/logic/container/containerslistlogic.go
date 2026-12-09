@@ -66,13 +66,23 @@ func (l *ContainersListLogic) ContainersList() (resp *types.Resp, err error) {
 	resp.Msg = "success"
 	var containerInfoList []Info
 	list = utiles.CheckImageUpdate(l.svcCtx, list)
+	// 仅在卡片列表响应中屏蔽 NEW，不改变调度使用的更新状态或过滤容器。
+	cfg := l.svcCtx.AppConfig.Get().Telegram
+	var mutedNames map[string]bool
+	if cfg.MuteLevel >= 1 {
+		mutedNames = make(map[string]bool, len(cfg.MutedContainers))
+		for _, name := range cfg.MutedContainers {
+			mutedNames[name] = true
+		}
+	}
 	for _, v := range list {
 		var containerInfo Info
 		containerInfo.Id = v.ID
 		containerInfo.Status = v.State
+		containerInfo.HaveUpdate = v.Update
 		if len(v.Names) > 0 {
-			ContainerName := v.Names[0][1:]
-			containerInfo.Name = ContainerName
+			containerInfo.Name = strings.TrimPrefix(v.Names[0], "/")
+			containerInfo.HaveUpdate = v.Update && !mutedNames[containerInfo.Name]
 		} else {
 			containerInfo.Name = "get container name error"
 			l.Error("get container name error" + v.ID)
@@ -106,7 +116,6 @@ func (l *ContainersListLogic) ContainersList() (resp *types.Resp, err error) {
 		t := time.Unix(v.Created, 0)
 		containerInfo.CreateTime = t.Format("2006-01-02 15:04:05")
 		containerInfo.RunningTime = v.Status
-		containerInfo.HaveUpdate = v.Update
 		// 收集暴露到宿主机的公共端口并去重，供前端探测站点 favicon
 		seenPorts := make(map[int]struct{})
 		// 同时收集端口映射对（宿主机端口:容器端口/协议），去重后供前端展示

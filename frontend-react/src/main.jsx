@@ -37,6 +37,14 @@ const registerServiceWorker = () => {
   }
 }
 
+// 仅主屏幕独立应用限制页面缩放，普通浏览器保留无障碍缩放和原有 viewport。
+if (window.matchMedia('(display-mode: standalone)').matches || navigator.standalone === true) {
+  const viewport = document.querySelector('meta[name="viewport"]')
+  if (viewport) viewport.content += ', maximum-scale=1, user-scalable=no'
+  // 允许单指滚动；不把双指或双击解释为页面缩放手势。
+  document.documentElement.style.touchAction = 'pan-x pan-y'
+}
+
 // 在应用启动时设置 favicon
 setFavicon()
 
