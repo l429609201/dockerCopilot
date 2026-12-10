@@ -206,10 +206,7 @@ func (b *Bot) promptExec(chatID int64, id, name, hostID string, messageID, userI
 	client := b.client
 	b.mu.Unlock()
 	s := &shellSession{id: id, name: name, hostID: hostID, token: hex.EncodeToString(nonce[:]), chatID: chatID, ownerID: userID, resultMsgID: messageID, done: make(chan struct{}), input: make(chan shellInput, 32), lastActive: time.Now(), client: client}
-	if private {
-		s.widget, s.menuID, s.resultMsgID = true, messageID, 0
-		s.back = b.returnMenu(chatID, messageID)
-	}
+	// 私聊与群聊均直接编辑触发 Shell 的菜单消息，不发送 Widget。
 	b.shellMu.Lock()
 	if b.shellStopped || b.shells[chatID] != nil || len(b.shells) >= 16 {
 		b.shellMu.Unlock()
