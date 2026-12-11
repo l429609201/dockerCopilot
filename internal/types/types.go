@@ -78,6 +78,22 @@ type RemoveImageReq struct {
 	Force bool `form:"force,default=false"`
 }
 
+type PullImageReq struct {
+	ImageName string `json:"imageName"`
+	ImageTag  string `json:"imageTag"`
+	// HostID 目标 Docker 主机（多 Docker 管理），空表示本地。
+	HostID string `json:"hostId,optional"`
+	// RegistryID 拉取时使用的凭据ID；空表示匿名拉取；"auto" 表示按镜像自动匹配。
+	RegistryID string `json:"registryId,optional"`
+}
+
+type ExportImageReq struct {
+	IdReq
+	// Ref 镜像引用（名字:标签）。提供时按引用导出，tar 内会记录 RepoTags，
+	// docker load 后自动带上标签；为空（如悬空镜像）时按 ID 导出。
+	Ref string `form:"ref,optional"`
+}
+
 // PruneImagesReq 批量清理镜像请求：提交镜像ID列表，异步逐个删除。
 type PruneImagesReq struct {
 	Ids   []string `json:"ids"`

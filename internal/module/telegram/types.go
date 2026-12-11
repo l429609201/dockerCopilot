@@ -14,6 +14,22 @@ type Update struct {
 	UpdateID      int64          `json:"update_id"`
 	Message       *Message       `json:"message"`
 	CallbackQuery *CallbackQuery `json:"callback_query"`
+	WidgetQuery   *WidgetQuery   `json:"widget_query"`
+}
+
+// WidgetQuery 是单条组件消息的查询；内联消息可能没有 Chat 和 MessageID。
+type WidgetQuery struct {
+	ID        string          `json:"id"`
+	From      *User           `json:"from"`
+	Chat      *Chat           `json:"chat"`
+	MessageID int64           `json:"message_id"`
+	Data      string          `json:"data"`
+	Type      WidgetQueryType `json:"type"`
+}
+
+// WidgetQueryType 只读取类别，不解析与终端无关的钱包数据。
+type WidgetQueryType struct {
+	Type string `json:"type"`
 }
 
 // Message 文本消息。
@@ -78,6 +94,9 @@ func (u *Update) ChatID() int64 {
 	}
 	if u.CallbackQuery != nil && u.CallbackQuery.Message != nil && u.CallbackQuery.Message.Chat != nil {
 		return u.CallbackQuery.Message.Chat.ID
+	}
+	if u.WidgetQuery != nil && u.WidgetQuery.Chat != nil {
+		return u.WidgetQuery.Chat.ID
 	}
 	return 0
 }

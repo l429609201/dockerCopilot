@@ -9,7 +9,7 @@ import { cn } from '../utils/cn.js'
 // 修改：有新任务时不自动弹开，只显示红色角标提示。
 // 支持右滑关闭手势（移动端优化）。
 export function TaskPanel() {
-  const { tasks, removeTask } = useTasks()
+  const { tasks, dismissTasks } = useTasks()
   const [open, setOpen] = useState(false)
   const drawerRef = useRef(null)
   const touchStartX = useRef(0)
@@ -25,7 +25,7 @@ export function TaskPanel() {
   const handleCancel = async (id) => {
     try { await progressAPI.cancelProgress(id) } catch (e) { console.error('取消任务失败:', e) }
   }
-  const clearDone = () => done.forEach(t => removeTask(t.id))
+  const clearDone = () => dismissTasks(done)
 
   // 右滑关闭手势处理
   useEffect(() => {
@@ -141,14 +141,14 @@ export function TaskPanel() {
               {running.length > 0 && (
                 <TaskGroup title="执行中" count={running.length}>
                   {running.map(t => (
-                    <TaskRow key={t.id} task={t} onRemove={() => removeTask(t.id)} onCancel={() => handleCancel(t.id)} />
+                    <TaskRow key={t.id} task={t} onRemove={() => dismissTasks([t])} onCancel={() => handleCancel(t.id)} />
                   ))}
                 </TaskGroup>
               )}
               {done.length > 0 && (
                 <TaskGroup title="已结束" count={done.length}>
                   {done.map(t => (
-                    <TaskRow key={t.id} task={t} onRemove={() => removeTask(t.id)} onCancel={() => handleCancel(t.id)} />
+                    <TaskRow key={t.id} task={t} onRemove={() => dismissTasks([t])} onCancel={() => handleCancel(t.id)} />
                   ))}
                 </TaskGroup>
               )}

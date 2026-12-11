@@ -3,6 +3,7 @@ package utiles
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/docker/docker/api/types/container"
 	"github.com/l429609201/dockerCopilot/internal/module/appconfig"
@@ -38,6 +39,10 @@ func GetContainerListFromHost(ctx *svc.ServiceContext, hostID string) ([]MyType.
 			HostID:    host.ID,
 			HostName:  host.Name,
 		}
+		// 主机配置查不到时回退为请求的主机ID，保证更新状态按正确主机匹配
+		if c.HostID == "" {
+			c.HostID = hostID
+		}
 		// 填充 CreateImage：从 inspect 获取 Config.Image（创建时的镜像名）
 		// 这样即使镜像 tag 更新后 Image 字段变空，CreateImage 仍保持稳定
 		if inspectData, err := cli.ContainerInspect(context.Background(), dockerContainerInfo.ID); err == nil {
@@ -71,9 +76,33 @@ func GetAllContainers(ctx *svc.ServiceContext) ([]MyType.Container, error) {
 }
 
 func CheckImageUpdate(ctx *svc.ServiceContext, containerListData []MyType.Container) []MyType.Container {
+	// 读取配置：屏蔽级别和黑名单
+	cfg := ctx.AppConfig.Get()
+	muteLevel := cfg.Telegram.MuteLevel
+	mutedSet := make(map[string]struct{}, len(cfg.Telegram.MutedContainers))
+	for _, name := range cfg.Telegram.MutedContainers {
+		mutedSet[name] = struct{}{}
+	}
+
 	for i, v := range containerListData {
+		// Names 是 []string（如 ["/container_name"]），与 Bot 屏蔽面板一致取首个并去掉前导 "/"
+		containerName := ""
+		if len(v.Names) > 0 {
+			containerName = strings.TrimPrefix(v.Names[0], "/")
+		}
+
+		// 级别2：跳过检查黑名单容器（无名容器不可能在黑名单中）
+		if muteLevel >= 2 && containerName != "" {
+			if _, muted := mutedSet[containerName]; muted {
+				// 黑名单容器直接标记为无更新，不读取检查结果
+				containerListData[i].Update = false
+				continue
+			}
+		}
+
 		// 通过并发安全的方法读取，避免与后台检查 goroutine 并发读写 map 导致进程崩溃
-		if needUpdate, ok := ctx.HubImageInfo.NeedUpdate(v.ImageID); ok && needUpdate {
+		// 按容器所属主机读取结果，远程主机容器只使用本主机镜像的检查结论
+		if needUpdate, ok := ctx.HubImageInfo.NeedUpdate(v.HostID, v.ImageID); ok && needUpdate {
 			containerListData[i].Update = true
 		}
 	}

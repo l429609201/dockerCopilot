@@ -175,6 +175,12 @@ func RegisterHandlers(server *rest.Server, serverCtx *svc.ServiceContext) {
 				Path:    "/images/check-update",
 				Handler: image.CheckUpdateHandler(serverCtx),
 			},
+			{
+				// 拉取镜像：支持指定镜像名、tag、主机和凭据，异步执行
+				Method:  http.MethodPost,
+				Path:    "/image/pull",
+				Handler: image.PullHandler(serverCtx),
+			},
 		},
 		rest.WithJwt(serverCtx.Config.Auth.AccessSecret),
 		rest.WithPrefix("/api"),
@@ -592,6 +598,12 @@ func RegisterHandlers(server *rest.Server, serverCtx *svc.ServiceContext) {
 				Method:  http.MethodGet,
 				Path:    "/progress/stream",
 				Handler: ops.ProgressStreamHandler(serverCtx),
+			},
+			{
+				// 导出镜像为 tar 离线包（浏览器 <a> 下载无法带 Authorization 头，用 query token）
+				Method:  http.MethodGet,
+				Path:    "/image/:id/export",
+				Handler: image.ExportHandler(serverCtx),
 			},
 		},
 		rest.WithPrefix("/api"),
